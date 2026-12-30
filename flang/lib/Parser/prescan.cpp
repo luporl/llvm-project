@@ -119,6 +119,61 @@ void Prescanner::Statement() {
   LineClassification line{ClassifyLine(statementStart)};
   switch (line.kind) {
   case LineClassification::Kind::Comment:
+    if (condContinuationLine_ == nextLine_) {
+      // llvm::errs() << "LLL: Statement: condContinuationLine: [" << nextLine_ << "]\n";
+
+      // Set directiveSentinel_ (used by line continuation code)
+      //
+      // Reclassify line, as a continuation kind
+      LineClassification line2{
+        ClassifyLine(statementStart, LineKind::Continuation)};
+      CHECK(line2.kind == LineClassification::Kind::CompilerDirective);
+      CHECK(line2.sentinel && IsOpenMPConditionalLine(line2.sentinel));
+      directiveSentinel_ = line2.sentinel;
+
+      // Emit conditional continuation line unmodified.
+      BeginSourceLineAndAdvance();
+
+      // Lex '!'
+      bool b{NextToken(tokens)};
+      CHECK(b);
+      CHECK(tokens.TokenAt(0) == "!");
+      CHECK(tokens.TokenAt(0).size() == 1);
+      CHECK(*at_ == '$');
+
+      // Insert a space after "!$" if needed
+      // (to make it behave as regular "!$" and avoid code changes)
+      if (!IsSpaceOrTab(at_ + 1)) {
+        ++at_;
+        EmitChar(tokens, '$');
+        EmitChar(tokens, ' ');
+        tokens.CloseToken();
+      } else {
+        bool b{NextToken(tokens)};
+        CHECK(b);
+        CHECK(tokens.TokenAt(1) == "$");
+        //CHECK(tokens.TokenAt(0).size() == 1);
+      }
+
+      // Get and emit remaining tokens
+      while (NextToken(tokens)) {
+      }
+      tokens.ToLowerCase();
+      CheckAndEmitLine(tokens, GetCurrentProvenance());
+
+      // Check if next line is also a conditional continuation line.
+      if (tokens.TokenAt(tokens.SizeInTokens() - 1)  == "&") {
+        LineClassification lClass{
+          ClassifyLine(nextLine_, LineKind::Continuation)};
+        if (lClass.sentinel && IsOpenMPConditionalLine(lClass.sentinel)) {
+          condContinuationLine_ = nextLine_;
+        }
+      }
+
+      // TODO do other needed CompilerDirective stuff
+      return;
+    }
+
     nextLine_ += line.payloadOffset; // advance to '!' or newline
     NextLine();
     return;
@@ -1451,7 +1506,8 @@ bool Prescanner::SkipCommentLine(bool afterAmpersand) {
   } else if (inPreprocessorDirective_) {
   } else {
     auto lineClass{ClassifyLine(nextLine_)};
-    if (lineClass.kind == LineClassification::Kind::Comment) {
+    if (lineClass.kind == LineClassification::Kind::Comment &&
+        condContinuationLine_ != nextLine_) {
       nextLine_ += lineClass.payloadOffset; // advance to '!' or newline
       NextLine();
       return true;
@@ -1618,10 +1674,19 @@ constexpr bool IsDirective(const char *match, const char *dir) {
 const char *Prescanner::GetFreeFormContinuationLine(
     bool ampersand, const char *p) {
   const char *lineStart{nextLine_};
+  auto isOMPConditional = [&]() {
+    LineClassification lClass{ClassifyLine(lineStart, LineKind::Continuation)};
+    return lClass.kind == LineClassification::Kind::CompilerDirective &&
+           lClass.sentinel && IsOpenMPConditionalLine(lClass.sentinel);
+  };
   if (InCompilerDirective()) {
     if (InConditionalLine()) {
       if (preprocessingOnly_) {
-        // in -E mode, don't treat !$/!@acc/!@cuf as a continuation
+        // in -E mode, don't treat !$/!@acc/!@cuf as a continuation,
+        // but record an OpenMP one for its classification.
+        if (ampersand && isOMPConditional()) {
+          condContinuationLine_ = nextLine_;
+        }
         return nullptr;
       } else if (*p == '!') {
         if (auto lClass{IsCompilerDirectiveSentinelAfterKeywordMacro(
@@ -1671,11 +1736,17 @@ const char *Prescanner::GetFreeFormContinuationLine(
       return nullptr;
     }
   }
-  if (p[0] == '!' && !preprocessingOnly_) {
+  if (p[0] == '!') {
     // Conditional lines can be continuations
     if (auto lClass{IsCompilerDirectiveSentinelAfterKeywordMacro(
             p + 1, LineKind::Continuation)}) {
-      if (lClass->sentinel &&
+      if (lClass->sentinel && preprocessingOnly_) {
+        // In -E mode, conditional lines are not joined as continuation
+        // lines, but an OpenMP one is recorded for its classification.
+        if (ampersand && IsOpenMPConditionalLine(lClass->sentinel)) {
+          condContinuationLine_ = nextLine_;
+        }
+      } else if (lClass->sentinel &&
           ((IsOpenMPConditionalLine(lClass->sentinel) &&
                features_.IsEnabled(LanguageFeature::OpenMP)) ||
               (IsOpenACCConditionalLine(lClass->sentinel) &&
@@ -1883,11 +1954,11 @@ Prescanner::IsFixedFormCompilerDirectiveLine(const char *start) const {
 }
 
 std::optional<Prescanner::LineClassification>
-Prescanner::IsFreeFormCompilerDirectiveLine(const char *start) const {
+Prescanner::IsFreeFormCompilerDirectiveLine(const char *start, LineKind lineKind) const {
   if (const char *p{
           SkipWhiteSpaceIncludingEmptyMacros(start, /*cComment=*/nullptr)};
       p && *p == '!') {
-    if (auto lnClass{IsCompilerDirectiveSentinelAfterKeywordMacro(p + 1)}) {
+    if (auto lnClass{IsCompilerDirectiveSentinelAfterKeywordMacro(p + 1, lineKind)}) {
       if (lnClass->kind == LineClassification::Kind::CompilerDirective) {
         const char *sentinel{lnClass->sentinel};
         CHECK(sentinel != nullptr);
@@ -2052,7 +2123,8 @@ auto Prescanner::IsCompilerDirectiveSentinelAfterKeywordMacro(const char *p,
   return std::nullopt;
 }
 
-auto Prescanner::ClassifyLine(const char *start) const -> LineClassification {
+auto Prescanner::ClassifyLine(const char *start, LineKind lineKind) const
+    -> LineClassification {
   if (inFixedForm_) {
     if (std::optional<LineClassification> lc{
             IsFixedFormCompilerDirectiveLine(start)}) {
@@ -2063,7 +2135,7 @@ auto Prescanner::ClassifyLine(const char *start) const -> LineClassification {
     }
   } else {
     if (std::optional<LineClassification> lc{
-            IsFreeFormCompilerDirectiveLine(start)}) {
+            IsFreeFormCompilerDirectiveLine(start, lineKind)}) {
       return std::move(*lc);
     }
     if (const char *bang{IsFreeFormComment(start)}) {

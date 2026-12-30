@@ -270,8 +270,9 @@ private:
   std::optional<LineClassification> IsFixedFormCompilerDirectiveLine(
       const char *) const;
   std::optional<LineClassification> IsFreeFormCompilerDirectiveLine(
-      const char *) const;
-  LineClassification ClassifyLine(const char *) const;
+      const char *, LineKind lineKind = LineKind::Unknown) const;
+  LineClassification ClassifyLine(const char *,
+      LineKind lineKind = LineKind::Unknown) const;
   LineClassification ClassifyLine(
       TokenSequence &, Provenance newlineProvenance) const;
   bool SourceFormChange(std::string &&);
@@ -288,6 +289,9 @@ private:
   common::LanguageFeatureControl features_;
   bool preprocessingEnabled_{false};
   bool preprocessingOnly_{false};
+  // In -E mode, an OpenMP conditional compilation line that would be joined
+  // as a continuation line of the previous one.
+  const char *condContinuationLine_ {nullptr};
   bool expandIncludeLines_{true};
   bool isNestedInIncludeDirective_{false};
   bool backslashFreeFormContinuation_{false};
